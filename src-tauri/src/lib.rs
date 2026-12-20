@@ -14,7 +14,7 @@ use core::{
 };
 use media::{
     build_cine_motion_filtergraph, build_filtergraph, build_reframe_filtergraph, detect_hardware_encoders, estimate_face_track_points, estimate_manual_assist_track_points, estimate_person_bytetrack_arcface_points, estimate_person_track_points, finalize_reframe_track_points, ReframeTrackPoint,
-    create_preview_proxy, create_preview_proxy_with_audio, inspect_preview_proxy, ffmpeg_binary, ffprobe_binary, probe_video, render_with_ffmpeg, score_face_folder_with_onnx_python, tool_version_line, verify_onnx_assets,
+    create_preview_proxy, create_preview_proxy_with_audio, inspect_preview_proxy, ffmpeg_binary, ffprobe_binary, probe_video, render_with_ffmpeg, render_with_ffmpeg_segment, score_face_folder_with_onnx_python, tool_version_line, verify_onnx_assets,
 };
 use rfd::FileDialog;
 use serde::{Deserialize, Serialize};
@@ -326,6 +326,10 @@ pub struct CineMotionRenderRequest {
     pub preset: ExportPreset,
     pub preview: bool,
     pub encoder: Option<VideoEncoder>,
+    #[serde(default)]
+    pub preview_start_sec: Option<f64>,
+    #[serde(default)]
+    pub preview_duration_sec: Option<f64>,
     #[serde(default)]
     pub events: Vec<CineMotionEvent>,
 }
@@ -1253,11 +1257,24 @@ fn render_cine_motion(request: CineMotionRenderRequest, state: State<AppState>) 
     let available_hw = detect_hardware_encoders(&ffmpeg).map_err(|e| format!("{e:#}"))?;
     let requested_encoder = request.encoder.clone().unwrap_or(VideoEncoder::Auto);
     let chosen_encoder = resolve_encoder(requested_encoder.clone(), &available_hw)?;
-    let frame_rate = if request.preview { 18 } else { preset_frame_rate(&request.preset) };
+    let frame_rate = if request.preview { 15 } else { preset_frame_rate(&request.preset) };
     let (out_width, out_height) = if request.preview {
-        (540, 960)
+        (360, 640)
     } else {
         preset_dimensions(&request.preset)
+    };
+    let preview_start_sec = if request.preview {
+        let requested = request.preview_start_sec.unwrap_or(0.0);
+        Some(requested.clamp(0.0, info.duration_sec.max(0.0)))
+    } else {
+        None
+    };
+    let preview_duration_sec = if request.preview {
+        let requested = request.preview_duration_sec.unwrap_or(8.0);
+        let remaining = (info.duration_sec - preview_start_sec.unwrap_or(0.0)).max(0.1);
+        Some(requested.clamp(2.0, 12.0).min(remaining))
+    } else {
+        None
     };
     let filtergraph = build_cine_motion_filtergraph(&request.events, out_width, out_height);
 
@@ -1286,7 +1303,7 @@ fn render_cine_motion(request: CineMotionRenderRequest, state: State<AppState>) 
         }
 
         let mut effective_encoder = chosen_encoder.clone();
-        let mut render_result = render_with_ffmpeg(
+        let mut render_result = render_with_ffmpeg_segment(
             &ffmpeg,
             Path::new(&input_video),
             Path::new(&output_path),
@@ -1296,6 +1313,8 @@ fn render_cine_motion(request: CineMotionRenderRequest, state: State<AppState>) 
             !request.preview,
             frame_rate,
             info.duration_sec,
+            preview_start_sec,
+            preview_duration_sec,
             effective_encoder.clone(),
             |progress: f64, message: String| {
                 if let Ok(mut s) = status.lock() {
@@ -1313,7 +1332,7 @@ fn render_cine_motion(request: CineMotionRenderRequest, state: State<AppState>) 
                 s.message = "NVENC driver mismatch detected. Retrying Cine Motion render with CPU (libx264)...".to_string();
             }
             effective_encoder = VideoEncoder::Cpu;
-            render_result = render_with_ffmpeg(
+            render_result = render_with_ffmpeg_segment(
                 &ffmpeg,
                 Path::new(&input_video),
                 Path::new(&output_path),
@@ -1323,6 +1342,8 @@ fn render_cine_motion(request: CineMotionRenderRequest, state: State<AppState>) 
                 !request.preview,
                 frame_rate,
                 info.duration_sec,
+                preview_start_sec,
+                preview_duration_sec,
                 effective_encoder.clone(),
                 |progress: f64, message: String| {
                     if let Ok(mut s) = status.lock() {

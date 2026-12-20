@@ -8,6 +8,7 @@ const SETTINGS_KEY = "naVShorts.motion.v1";
 const CINE_SETTINGS_KEY = "naVShorts.cineMotion.v1";
 const DEFAULT_MOTION_MODE = "cineMotion";
 const DEFAULT_WORK_DIR = "S:\\tools\\codex\\workdir\\naVShorts";
+const CINE_RENDER_PREVIEW_DURATION_SEC = 8;
 const CINE_DEFAULTS = {
   zoomSoftStrength: 1.05,
   zoomStrongStrength: 1.08,
@@ -203,6 +204,47 @@ function computeCinePreview(events, currentTime) {
   };
 }
 
+function eventActiveWindow(event) {
+  return {
+    start: Math.max(0, Number(event.timeSec) || 0),
+    end: Math.max(0, Number(event.timeSec) || 0) + clampNumber((Number(event.attackSec) || 0.15) + (Number(event.releaseSec) || 1), 0.2, 5),
+  };
+}
+
+function buildPreviewClip(events, currentTime, videoDurationSec, durationSec = CINE_RENDER_PREVIEW_DURATION_SEC) {
+  const duration = clampNumber(durationSec, 2, 12);
+  const sourceDuration = Math.max(0, Number(videoDurationSec) || 0);
+  const maxStart = Math.max(0, sourceDuration - duration);
+  let start = clampNumber((Number(currentTime) || 0) - 2, 0, maxStart);
+  let end = start + duration;
+
+  const selectEvents = () => events
+    .filter((event) => {
+      const active = eventActiveWindow(event);
+      return active.end >= start && active.start <= end;
+    })
+    .map((event) => ({
+      ...event,
+      timeSec: Math.max(0, Number(event.timeSec || 0) - start),
+    }));
+
+  let clippedEvents = selectEvents();
+  if (!clippedEvents.length && events.length) {
+    const nearest = [...events].sort((a, b) => (
+      Math.abs(Number(a.timeSec || 0) - Number(currentTime || 0)) - Math.abs(Number(b.timeSec || 0) - Number(currentTime || 0))
+    ))[0];
+    start = clampNumber((Number(nearest.timeSec) || 0) - 2, 0, maxStart);
+    end = start + duration;
+    clippedEvents = selectEvents();
+  }
+
+  return {
+    startSec: start,
+    durationSec: Math.min(duration, Math.max(0.1, sourceDuration - start) || duration),
+    events: clippedEvents,
+  };
+}
+
 function ActionButton({ icon: Icon, children, className = "", ...props }) {
   return (
     <button
@@ -255,6 +297,8 @@ export default function MotionWorkspace({ reframedInput }) {
   const [cineHoverPoint, setCineHoverPoint] = useState({ x: 0.5, y: 0.5 });
   const [cineVideoInfo, setCineVideoInfo] = useState(null);
   const [cineCurrentTime, setCineCurrentTime] = useState(0);
+  const [showingRenderedPreview, setShowingRenderedPreview] = useState(false);
+  const [renderedPreviewClipStart, setRenderedPreviewClipStart] = useState(0);
 
   useEffect(() => {
     try {
@@ -464,6 +508,11 @@ export default function MotionWorkspace({ reframedInput }) {
         return;
       }
       if (!cineVideoRef.current?.src) return;
+      if (showingRenderedPreview && ["q", "z", "x", "c", "v", "b", "n", "m"].includes(event.key.toLowerCase())) {
+        event.preventDefault();
+        setStatusText("Back to Source Preview before recording more Cine Motion events.");
+        return;
+      }
 
       const record = (type, patch = {}) => {
         const current = cineVideoRef.current;
@@ -530,7 +579,7 @@ export default function MotionWorkspace({ reframedInput }) {
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [cineHoverPoint, motionMode, recordHitPushEvent]);
+  }, [cineHoverPoint, motionMode, recordHitPushEvent, showingRenderedPreview]);
 
   useEffect(() => () => {
     if (cineBlobUrl.startsWith("blob:")) URL.revokeObjectURL(cineBlobUrl);
@@ -688,8 +737,24 @@ export default function MotionWorkspace({ reframedInput }) {
     if (cineBlobUrl.startsWith("blob:")) URL.revokeObjectURL(cineBlobUrl);
     const blobUrl = await loadPreviewBlobUrl(previewPath);
     setCineBlobUrl(blobUrl);
+    setShowingRenderedPreview(false);
+    setRenderedPreviewClipStart(0);
     setCineMeta(`Video ${info.width}x${info.height} | ${info.fps.toFixed(2)} fps | duration ${info.duration_sec.toFixed(2)} sec | events ${sanitizeCineEvents(cineEvents).length}`);
     if (!silent) setStatusText("Source video loaded for Cine Motion.");
+  };
+
+  const restoreSourcePreview = async () => {
+    try {
+      if (!cinePreviewPath) throw new Error("Source preview is not ready. Re-open the video first.");
+      if (cineBlobUrl.startsWith("blob:")) URL.revokeObjectURL(cineBlobUrl);
+      const blobUrl = await loadPreviewBlobUrl(cinePreviewPath);
+      setCineBlobUrl(blobUrl);
+      setShowingRenderedPreview(false);
+      setRenderedPreviewClipStart(0);
+      setStatusText("Back to source preview. You can record more Cine Motion events.");
+    } catch (error) {
+      setStatusText(String(error));
+    }
   };
 
   const toggleCinePlayback = async () => {
@@ -734,6 +799,11 @@ export default function MotionWorkspace({ reframedInput }) {
       if (!eventsForRender.length) throw new Error("Add at least one Cine Motion event before rendering.");
       const output = cineOutputPath.trim() || buildFinalOutputPath(cineVideoPath.trim(), "cinemotion");
       if (!cineOutputPath.trim()) setCineOutputPath(output);
+      const previewClip = preview
+        ? buildPreviewClip(eventsForRender, cineCurrentTime, cineVideoInfo?.duration_sec, CINE_RENDER_PREVIEW_DURATION_SEC)
+        : null;
+      const renderEvents = preview ? previewClip.events : eventsForRender;
+      if (!renderEvents.length) throw new Error("No Cine Motion events are near the preview window. Move the playhead near an event and try preview again.");
       const renderOutputPath = preview
         ? buildPreviewOutputPath(output, cineVideoPath.trim(), appConfig.workDir)
         : buildCineOutputPath(cineVideoPath.trim(), appConfig.workDir);
@@ -748,10 +818,20 @@ export default function MotionWorkspace({ reframedInput }) {
           preset: cinePreset,
           preview,
           encoder: cineEncoder,
-          events: eventsForRender,
+          previewStartSec: previewClip?.startSec ?? null,
+          previewDurationSec: previewClip?.durationSec ?? null,
+          events: renderEvents,
         },
       });
       const status = await trackRenderJob(jobId, preview ? "Cine preview completed" : "Cine Motion completed");
+      if (preview && status?.state === "completed") {
+        if (cineBlobUrl.startsWith("blob:")) URL.revokeObjectURL(cineBlobUrl);
+        const blobUrl = await loadPreviewBlobUrl(renderOutputPath);
+        setCineBlobUrl(blobUrl);
+        setShowingRenderedPreview(true);
+        setRenderedPreviewClipStart(previewClip?.startSec ?? 0);
+        setStatusText(`Rendered preview is showing (${secondsLabel(previewClip?.startSec ?? 0)} + ${Number(previewClip?.durationSec ?? 0).toFixed(1)} sec).`);
+      }
       if (!preview && status?.state === "completed") {
         const movedPath = await invoke("move_file_to_path", {
           sourcePath: renderOutputPath,
@@ -772,7 +852,7 @@ export default function MotionWorkspace({ reframedInput }) {
   const canRenderCineMotion = safeCineEvents.length > 0;
   const cinePreview = useMemo(() => computeCinePreview(safeCineEvents, cineCurrentTime), [safeCineEvents, cineCurrentTime]);
   const livePreviewZoom = cinePreview.zoom;
-  const cinePreviewTransform = `translate(${(-cinePreview.panX * 60).toFixed(2)}%, ${(-cinePreview.panY * 60).toFixed(2)}%) scale(${livePreviewZoom.toFixed(4)})`;
+  const cinePreviewTransform = showingRenderedPreview ? "none" : `translate(${(-cinePreview.panX * 60).toFixed(2)}%, ${(-cinePreview.panY * 60).toFixed(2)}%) scale(${livePreviewZoom.toFixed(4)})`;
 
   return (
     <div className="grid min-h-full grid-cols-[minmax(0,1.6fr)_340px] gap-4">
@@ -885,13 +965,13 @@ export default function MotionWorkspace({ reframedInput }) {
           </div>
         ) : (
           <>
-            <div className="relative mt-4 overflow-hidden rounded-[26px] border border-line bg-[#09101d] shadow-[0_18px_36px_rgba(15,23,42,0.18)]">
+            <div className="relative mt-4 flex justify-center overflow-hidden rounded-[26px] border border-line bg-[#09101d] shadow-[0_18px_36px_rgba(15,23,42,0.18)]">
               <video
                 ref={cineVideoRef}
                 src={cineBlobUrl}
                 controls
                 playsInline
-                className="block h-[clamp(420px,56vh,700px)] w-full origin-center bg-[#09101d] object-contain transition-transform duration-75 ease-out"
+                className="block aspect-[9/16] h-[clamp(460px,62vh,760px)] max-w-full origin-center bg-[#09101d] object-cover transition-transform duration-75 ease-out"
                 style={{ transform: cinePreviewTransform }}
                 onLoadedMetadata={(event) => {
                   setCineMeta(`Video ${event.currentTarget.videoWidth || cineVideoInfo?.width || 0}x${event.currentTarget.videoHeight || cineVideoInfo?.height || 0} | ${cineVideoInfo?.fps?.toFixed?.(2) || "0.00"} fps | duration ${Number(event.currentTarget.duration || cineVideoInfo?.duration_sec || 0).toFixed(2)} sec | events ${cineEvents.length}`);
@@ -906,13 +986,13 @@ export default function MotionWorkspace({ reframedInput }) {
                 }}
               />
               <div className="pointer-events-none absolute left-4 top-4 rounded-full border border-white/15 bg-black/55 px-3 py-1.5 text-xs font-semibold text-white shadow-[0_10px_24px_rgba(0,0,0,0.22)] backdrop-blur">
-                Live preview · {secondsLabel(cineCurrentTime)} · zoom {livePreviewZoom.toFixed(2)} · pan {cinePreview.panX.toFixed(2)}, {cinePreview.panY.toFixed(2)}
+                {showingRenderedPreview ? "Rendered preview" : "Live preview"} · {secondsLabel((showingRenderedPreview ? renderedPreviewClipStart : 0) + cineCurrentTime)} · zoom {showingRenderedPreview ? "baked" : livePreviewZoom.toFixed(2)} · pan {showingRenderedPreview ? "baked" : `${cinePreview.panX.toFixed(2)}, ${cinePreview.panY.toFixed(2)}`}
               </div>
             </div>
 
             <div className="mt-3 flex items-center justify-between gap-4 text-sm text-muted">
               <div>{cineMeta}</div>
-              <div>Record camera accents directly on the preview.</div>
+              <div>{showingRenderedPreview ? "Rendered preview is playback-only. Return to source preview to keep editing." : "Record camera accents directly on the preview."}</div>
             </div>
 
             <div className="mt-4 grid gap-3 rounded-[24px] border border-line bg-[#f8fafc]/80 p-4">
@@ -964,6 +1044,16 @@ export default function MotionWorkspace({ reframedInput }) {
                   </ActionButton>
                 </div>
               </div>
+              {showingRenderedPreview ? (
+                <div className="rounded-[20px] border border-sky-200 bg-sky-50 px-4 py-3 text-sm leading-6 text-sky-800">
+                  Rendered Preview is showing a short baked clip. Use Back to Source Preview before adding more events.
+                  <div className="mt-3">
+                    <ActionButton onClick={restoreSourcePreview} className="min-h-[38px] bg-white px-4 py-2 text-sky-800 shadow-none">
+                      Back to Source Preview
+                    </ActionButton>
+                  </div>
+                </div>
+              ) : null}
               <div className="rounded-[20px] border border-line bg-[#fbfcfe] px-4 py-3 text-sm leading-6 text-muted">
                 Shortcuts: Space play/pause, left/right move 5 sec, Q hit push, Z soft zoom, X strong zoom, C cursor focus, V/B pan left/right, N/M pan up/down, Ctrl+Z undo.
               </div>
@@ -999,7 +1089,7 @@ export default function MotionWorkspace({ reframedInput }) {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <ActionButton icon={Play} onClick={() => startCineRender(true)} disabled={!canRenderCineMotion} className="app-btn-ghost disabled:cursor-not-allowed disabled:opacity-50">
-                  Render Cine Preview
+                  Render 8s Preview
                 </ActionButton>
                 <ActionButton icon={Clapperboard} onClick={() => startCineRender(false)} disabled={!canRenderCineMotion} className="app-btn-primary disabled:cursor-not-allowed disabled:opacity-50">
                   Export Cine Motion

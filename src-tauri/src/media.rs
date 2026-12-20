@@ -1388,6 +1388,38 @@ pub fn render_with_ffmpeg<F: FnMut(f64, String)>(
     frame_rate: u32,
     duration_sec: f64,
     encoder: VideoEncoder,
+    progress: F,
+) -> Result<RenderExecutionReport> {
+    render_with_ffmpeg_segment(
+        ffmpeg_path,
+        input,
+        output,
+        filtergraph,
+        output_width,
+        output_height,
+        high_quality,
+        frame_rate,
+        duration_sec,
+        None,
+        None,
+        encoder,
+        progress,
+    )
+}
+
+pub fn render_with_ffmpeg_segment<F: FnMut(f64, String)>(
+    ffmpeg_path: &Path,
+    input: &Path,
+    output: &Path,
+    filtergraph: &str,
+    output_width: u32,
+    output_height: u32,
+    high_quality: bool,
+    frame_rate: u32,
+    duration_sec: f64,
+    input_start_sec: Option<f64>,
+    max_duration_sec: Option<f64>,
+    encoder: VideoEncoder,
     mut progress: F,
 ) -> Result<RenderExecutionReport> {
     if let Some(parent) = output.parent() {
@@ -1406,13 +1438,24 @@ pub fn render_with_ffmpeg<F: FnMut(f64, String)>(
         "error".to_string(),
         "-progress".to_string(),
         "pipe:1".to_string(),
-        "-i".to_string(),
-        input.display().to_string(),
+    ];
+    if let Some(start_sec) = input_start_sec {
+        if start_sec.is_finite() && start_sec > 0.0 {
+            args.extend(["-ss".to_string(), format!("{start_sec:.3}")]);
+        }
+    }
+    args.extend(["-i".to_string(), input.display().to_string()]);
+    if let Some(limit_sec) = max_duration_sec {
+        if limit_sec.is_finite() && limit_sec > 0.0 {
+            args.extend(["-t".to_string(), format!("{limit_sec:.3}")]);
+        }
+    }
+    args.extend([
         "-filter_script:v".to_string(),
         filter_script_path.display().to_string(),
         "-r".to_string(),
         frame_rate.to_string(),
-    ];
+    ]);
 
     let ultra_res = output_width >= 2000 || output_height >= 3000;
     let hq = high_quality || ultra_res;
@@ -1521,14 +1564,16 @@ pub fn render_with_ffmpeg<F: FnMut(f64, String)>(
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("out_time_ms=") {
             if let Ok(ms) = val.parse::<f64>() {
-                if duration_sec > 0.0 {
-                    progress((ms / 1_000_000.0 / duration_sec).clamp(0.0, 0.999), "Rendering".to_string());
+                let progress_duration_sec = max_duration_sec.unwrap_or(duration_sec);
+                if progress_duration_sec > 0.0 {
+                    progress((ms / 1_000_000.0 / progress_duration_sec).clamp(0.0, 0.999), "Rendering".to_string());
                 }
             }
         } else if let Some(val) = trimmed.strip_prefix("out_time_us=") {
             if let Ok(us) = val.parse::<f64>() {
-                if duration_sec > 0.0 {
-                    progress((us / 1_000_000.0 / duration_sec).clamp(0.0, 0.999), "Rendering".to_string());
+                let progress_duration_sec = max_duration_sec.unwrap_or(duration_sec);
+                if progress_duration_sec > 0.0 {
+                    progress((us / 1_000_000.0 / progress_duration_sec).clamp(0.0, 0.999), "Rendering".to_string());
                 }
             }
         }
